@@ -3,6 +3,8 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 st.set_page_config(layout="wide", page_title="RBS Scanner")
 
@@ -216,7 +218,22 @@ def fundamentals_status(stock):
     return ("pass" if (s_val > 0 and p_val > 0) else "fail"), s_str, p_str
 
 
+_now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+_market_open = _now_ist.weekday() < 5 and (9, 15) <= (_now_ist.hour, _now_ist.minute) < (15, 30)
+if _market_open:
+    st.warning(
+        f"⏰ Market is open right now ({_now_ist.strftime('%H:%M')} IST). Today's candle is unfinished, "
+        "so the reversal check can mislead. Best to scan after 3:30 PM, or keep the box below ticked "
+        "to use the last COMPLETED candle."
+    )
+
 with st.sidebar:
+    drop_partial = st.checkbox(
+        "Ignore today's unfinished candle",
+        value=_market_open,
+        help="When ticked, the scan drops today's candle if it is still forming and uses the last "
+             "completed day. Auto-ticked while the market is open."
+    )
     fund_mode = st.radio(
         "Fundamentals gate",
         ["Strict (must pass)", "Show unverified too", "Off"],
@@ -243,6 +260,8 @@ if st.button("Run RBS Scan"):
         try:
             stock = yf.Ticker(symbol)
             df = stock.history(period="1y")
+            if drop_partial and not df.empty and df.index[-1].date() == datetime.now(ZoneInfo("Asia/Kolkata")).date():
+                df = df.iloc[:-1]
             if df.empty or len(df) < 100:
                 no_data.append(symbol)
                 continue
@@ -335,6 +354,8 @@ if st.button("Run RBS Scan"):
 
     progress.empty()
 
+    if drop_partial and _market_open:
+        st.caption("Scan used the last COMPLETED candle; today's unfinished candle was ignored.")
     st.subheader("Scan funnel — where stocks drop out")
     st.dataframe(
         pd.DataFrame({"Stage": list(funnel.keys()), "Stocks remaining": list(funnel.values())}),
@@ -356,3 +377,4 @@ if st.button("Run RBS Scan"):
     if watch:
         st.subheader("👀 Watch list — at support, waiting for the reversal bar")
         st.dataframe(pd.DataFrame(watch), use_container_width=True)
+
