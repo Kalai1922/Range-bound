@@ -2,6 +2,7 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 import numpy as np
+import time
 
 st.set_page_config(layout="wide", page_title="RBS Scanner")
 
@@ -63,7 +64,6 @@ V200 = [
     "GRINDWELL.NS","BSOFT.NS","LOTUSDEV.NS","AIAENG.NS","TATATECH.NS","ELECON.NS","SUPREMEIND.NS",
     "EIHOTEL.NS","CLEAN.NS","NIITMTS.NS","SUNPHARMA.NS","AHLUCONT.NS","GPIL.NS","KIRLOSBROS.NS",
     "DABUR.NS","KEI.NS",
-    "BAJFINANCE.NS","MUTHOOTFIN.NS","SHRIRAMFIN.NS","CHOLAFIN.NS","SBICARD.NS","SUNDARMFIN.NS","FIVESTAR.NS",
 ]
 
 def dedupe(tickers):
@@ -79,69 +79,17 @@ V40 = dedupe(V40)
 V40_NEXT = dedupe(V40_NEXT)
 V200 = dedupe(V200)
 
-# ---------------- V50 (stricter V200 filter) ----------------
-FINANCIALS_V50 = {
-    "BAJFINANCE.NS", "MUTHOOTFIN.NS", "SHRIRAMFIN.NS", "CHOLAFIN.NS",
-    "SBICARD.NS", "SUNDARMFIN.NS", "FIVESTAR.NS"
-}
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def compute_v50_universe(v200_list, financials_set):
-    """Applies Vivek sir's stricter V50 filters on top of V200 (per V50of_v200 notes):
-    non-financials need Debt/Equity<0.2, Net Profit>Rs.250cr, ROCE>25%, YoY qtr profit growth>0,
-    price<0.75xATH. Financials (banks/NBFC) need ROE>15%, Net Profit>Rs.1500cr, price<0.75xATH.
-    PSU/government companies are excluded per the V200 criteria doc unless manually overridden.
-    NOTE: yfinance doesn't expose a true ROCE figure — this uses returnOnAssets as an imperfect
-    proxy, so any pass here still needs a Screener.in cross-check before you act on it, same as
-    the highest-ever-profit checks elsewhere in this app."""
-    passed = []
-    for symbol in v200_list:
-        try:
-            stock = yf.Ticker(symbol)
-            hist = stock.history(period="max")
-            if hist.empty:
-                continue
-            ath = hist['High'].max()
-            current_price = hist['Close'].iloc[-1]
-            if ath <= 0 or current_price >= 0.75 * ath:
-                continue
-
-            info = stock.info
-            net_income = info.get("netIncomeToCommon")
-            if net_income is None:
-                continue
-
-            if symbol in financials_set:
-                roe = info.get("returnOnEquity")
-                if roe is not None and roe * 100 > 15 and net_income > 1500 * 1e7:
-                    passed.append(symbol)
-            else:
-                debt_to_equity = info.get("debtToEquity")
-                roce_proxy = info.get("returnOnAssets")
-                if debt_to_equity is None or roce_proxy is None:
-                    continue
-                de_ratio = debt_to_equity / 100 if debt_to_equity > 5 else debt_to_equity
-                if de_ratio < 0.2 and net_income > 250 * 1e7 and roce_proxy * 100 > 25:
-                    passed.append(symbol)
-        except Exception:
-            continue
-    return passed
-
 st.caption(
     "NPA (bad-loan) trend is part of Vivek sir's fundamental filter for banks/NBFCs but isn't "
     "available through this data source — verify that manually on Screener.in for financial stocks."
 )
 
-option = st.selectbox("Select Stock Universe to Scan:", ["V40", "V40 Next", "V50", "V200", "Custom Tickers"])
+option = st.selectbox("Select Stock Universe to Scan:", ["V40", "V40 Next", "V200", "Custom Tickers"])
 
 if option == "V40":
     tickers = V40
 elif option == "V40 Next":
     tickers = V40_NEXT
-elif option == "V50":
-    with st.spinner("Applying V50 filters to the V200 universe... this checks fundamentals for every stock, so it can take a minute."):
-        tickers = compute_v50_universe(V200, FINANCIALS_V50)
-    st.caption(f"V50 found {len(tickers)} stock(s) passing the stricter filter. Cross-check on Screener.in before acting — see note above.")
 elif option == "V200":
     tickers = V200
 else:
@@ -232,30 +180,62 @@ def reversal_confirmed(df):
     lows = last3['Low'].values
     return highs[-1] > highs[-2] and lows[-1] > lows[-2]
 
-def fundamentals_improving(stock):
-    """Both TTM-proxy (YoY quarterly) revenue AND net profit must be positive. Returns
-    (is_improving, revenue_growth_str, profit_growth_str)."""
-    financials = stock.quarterly_financials
-    sales_growth, profit_growth = "N/A", "N/A"
-    s_val, p_val = None, None
-    if not financials.empty and financials.shape[1] >= 4:
-        rev_rows = [i for i in financials.index if 'Revenue' in i]
-        profit_rows = [i for i in financials.index if 'Net Income' in i]
-        if rev_rows:
-            r_now, r_prev = financials.loc[rev_rows[0]].iloc[0], financials.loc[rev_rows[0]].iloc[3]
-            if pd.notna(r_now) and pd.notna(r_prev) and r_prev > 0:
-                s_val = ((r_now - r_prev) / r_prev) * 100
-                sales_growth = f"{s_val:.1f}%"
-        if profit_rows:
-            p_now, p_prev = financials.loc[profit_rows[0]].iloc[0], financials.loc[profit_rows[0]].iloc[3]
-            if pd.notna(p_now) and pd.notna(p_prev) and p_prev > 0:
-                p_val = ((p_now - p_prev) / p_prev) * 100
-                profit_growth = f"{p_val:.1f}%"
-    is_improving = (s_val is not None and s_val > 0) and (p_val is not None and p_val > 0)
-    return is_improving, sales_growth, profit_growth
+def fundamentals_status(stock):
+    """Returns (status, revenue_yoy_str, profit_yoy_str).
+    status: 'pass' (both YoY > 0), 'fail' (a verified number is <= 0), 'unverified' (data missing).
+    YoY = latest quarter vs the SAME quarter last year (column 0 vs column 4)."""
+    try:
+        fin = stock.quarterly_financials
+    except Exception:
+        return "unverified", "N/A", "N/A"
+    if fin is None or fin.empty or fin.shape[1] < 5:
+        return "unverified", "N/A", "N/A"
+
+    def pick(exact, contains):
+        if exact in fin.index:
+            return exact
+        c = [i for i in fin.index if contains in i]
+        return c[0] if c else None
+
+    rev_row = pick("Total Revenue", "Revenue")
+    pro_row = pick("Net Income", "Net Income")
+
+    def yoy(row):
+        if row is None:
+            return None
+        now, prev = fin.loc[row].iloc[0], fin.loc[row].iloc[4]
+        if pd.notna(now) and pd.notna(prev) and prev > 0:
+            return (now - prev) / prev * 100
+        return None
+
+    s_val, p_val = yoy(rev_row), yoy(pro_row)
+    s_str = f"{s_val:.1f}%" if s_val is not None else "N/A"
+    p_str = f"{p_val:.1f}%" if p_val is not None else "N/A"
+    if s_val is None or p_val is None:
+        return "unverified", s_str, p_str
+    return ("pass" if (s_val > 0 and p_val > 0) else "fail"), s_str, p_str
+
+
+with st.sidebar:
+    fund_mode = st.radio(
+        "Fundamentals gate",
+        ["Strict (must pass)", "Show unverified too", "Off"],
+        index=1,
+        help="yfinance often has missing quarterly data for Indian stocks. 'Show unverified too' keeps "
+             "those stocks but marks them so you can check Screener.in yourself. Only a verified "
+             "decline removes a stock."
+    )
 
 if st.button("Run RBS Scan"):
-    results = []
+    results, watch, errors, no_data = [], [], [], []
+    funnel = {
+        "1. Tickers loaded": len(tickers),
+        "2. Price data received": 0,
+        "3. Valid 20%+ zig-zag range": 0,
+        "4. Sitting at support (3rd+ touch)": 0,
+        "5. Reversal bar present": 0,
+        "6. Fundamentals pass the gate": 0,
+    }
     progress = st.progress(0, text="Starting scan...")
 
     for n_done, symbol in enumerate(tickers, start=1):
@@ -264,7 +244,9 @@ if st.button("Run RBS Scan"):
             stock = yf.Ticker(symbol)
             df = stock.history(period="1y")
             if df.empty or len(df) < 100:
+                no_data.append(symbol)
                 continue
+            funnel["2. Price data received"] += 1
 
             close_lookup = df['Close'].values
             high_lookup = df['High'].values
@@ -290,7 +272,6 @@ if st.button("Run RBS Scan"):
                     is_zigzag, s_cnt, r_cnt = check_zigzag(s_touches_idx, r_touches_idx)
                     if not is_zigzag:
                         continue
-                    # Prefer the widest valid range if multiple candidates qualify
                     if best_candidate is None or range_width > best_candidate["range_width"]:
                         best_candidate = {
                             "support": s["price"], "resistance": r["price"],
@@ -300,26 +281,38 @@ if st.button("Run RBS Scan"):
 
             if best_candidate is None:
                 continue
+            funnel["3. Valid 20%+ zig-zag range"] += 1
 
-            # Must currently be sitting near support, on the 3rd-or-later touch
-            # Must be genuinely AT support, not above it (too far) and not BELOW it (broken down).
-            # The lower bound was missing before, which let already-broken supports pass as "near."
             near_support = (
                 best_candidate["support"] * (1 - level_tolerance) <= current_price
                 <= best_candidate["support"] * (1 + level_tolerance)
             )
-            is_3rd_plus_touch = best_candidate["support_touches"] >= 2  # 2 historical + this live one = 3rd+
-            if not (near_support and is_3rd_plus_touch):
+            if not (near_support and best_candidate["support_touches"] >= 2):
                 continue
+            funnel["4. Sitting at support (3rd+ touch)"] += 1
+
+            upside = ((best_candidate["resistance"] - current_price) / current_price) * 100
 
             if not reversal_confirmed(df):
+                # At support but no turn yet: keep as a watch-list name for the coming days
+                watch.append({
+                    "Symbol": symbol,
+                    "Current Price": f"₹{current_price:.2f}",
+                    "Support": round(best_candidate["support"], 2),
+                    "Resistance": round(best_candidate["resistance"], 2),
+                    "Range Width": f"{best_candidate['range_width']:.1f}%",
+                    "Upside to Resistance": f"{upside:.1f}%",
+                })
                 continue
+            funnel["5. Reversal bar present"] += 1
 
-            is_improving, sales_growth, profit_growth = fundamentals_improving(stock)
-            if not is_improving:
+            status, sales_growth, profit_growth = fundamentals_status(stock)
+            if fund_mode.startswith("Strict") and status != "pass":
                 continue
+            if fund_mode.startswith("Show") and status == "fail":
+                continue
+            funnel["6. Fundamentals pass the gate"] += 1
 
-            target_upside = ((best_candidate["resistance"] - current_price) / current_price) * 100
             results.append({
                 "Symbol": symbol,
                 "Current Price": f"₹{current_price:.2f}",
@@ -328,24 +321,38 @@ if st.button("Run RBS Scan"):
                 "Range Width": f"{best_candidate['range_width']:.1f}%",
                 "Support Touches": best_candidate["support_touches"],
                 "Resistance Touches": best_candidate["resistance_touches"],
-                "Reversal Confirmed": "✅",
+                "Fundamentals": {"pass": "✅ verified", "unverified": "⚠️ verify on Screener.in",
+                                 "fail": "❌"}.get(status, "—") if not fund_mode == "Off" else "not checked",
                 "YoY Revenue Growth": sales_growth,
                 "YoY Net Profit Growth": profit_growth,
-                "Target Upside": f"{target_upside:.1f}%"
+                "Target Upside": f"{upside:.1f}%",
             })
-        except Exception:
+        except Exception as e:
+            errors.append(f"{symbol}: {type(e).__name__}: {str(e)[:90]}")
             continue
+        finally:
+            time.sleep(0.1)  # gentle on yfinance, avoids rate-limit blanks
 
     progress.empty()
 
+    st.subheader("Scan funnel — where stocks drop out")
+    st.dataframe(
+        pd.DataFrame({"Stage": list(funnel.keys()), "Stocks remaining": list(funnel.values())}),
+        use_container_width=True, hide_index=True,
+    )
+    if no_data:
+        with st.expander(f"No price data for {len(no_data)} tickers (check symbol or rate limit)"):
+            st.write(", ".join(no_data))
+    if errors:
+        with st.expander(f"{len(errors)} errors during scan"):
+            st.write("\n".join(errors[:30]))
+
     if results:
-        res_df = pd.DataFrame(results)
-        st.success(f"Found {len(res_df)} stock(s) matching RBS — full rule set.")
-        st.dataframe(res_df, use_container_width=True)
+        st.success(f"Found {len(results)} stock(s) matching RBS.")
+        st.dataframe(pd.DataFrame(results), use_container_width=True)
     else:
-        st.info(
-            "No stocks currently satisfy all RBS conditions: 20%+ zig-zag range, "
-            "2+ alternating support/resistance touches, live 3rd-touch with reversal, "
-            "and both revenue & profit improving. This is expected to be a rare, narrow list — "
-            "that's the filter doing its job."
-        )
+        st.info("No full RBS match today. Check the funnel above to see which stage is removing stocks.")
+
+    if watch:
+        st.subheader("👀 Watch list — at support, waiting for the reversal bar")
+        st.dataframe(pd.DataFrame(watch), use_container_width=True)
